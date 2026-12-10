@@ -12,6 +12,11 @@ description: >
   (6) troubleshooting DingTalk connection or message delivery issues.
 type: communication
 
+c4:
+  delivery: stdin
+c4_capabilities:
+  attachments: true
+
 lifecycle:
   npm: true
   service:
@@ -101,6 +106,9 @@ node ~/zylos/.claude/skills/dingtalk/scripts/session-group.js "<endpoint>"
 ```
 
 ## Outbound Policy
+
+Send attachments per the comm-bridge rules. DingTalk sends the body first,
+followed by each native image or file in order.
 
 `send.js` checks the destination before sending (and again for queued
 retries). Whether a destination is a DM or a group comes from the component's

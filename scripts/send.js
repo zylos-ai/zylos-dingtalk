@@ -7,6 +7,7 @@
  *   node send.js <endpoint> <message>
  *   node send.js <endpoint> "[MEDIA:image]/path/to/image.png"
  *   node send.js <endpoint> "[MEDIA:file]/path/to/file.pdf"
+ *   node send.js   (C4 version-1 delivery packet on stdin)
  *
  * Endpoint format:
  *   staffId|type:p2p|msg:msgId    (DM)
@@ -24,6 +25,7 @@ import { getConfig } from '../src/lib/config.js';
 import { checkOutbound } from '../src/lib/outbound.js';
 import { readStore } from '../src/lib/conversations.js';
 import { parseEndpoint } from '../src/lib/session-group.js';
+import { checkAttachmentFiles, readDelivery } from '../src/lib/delivery-input.js';
 
 dotenv.config({ path: path.join(os.homedir(), 'zylos/.env') });
 
@@ -33,15 +35,6 @@ const MAX_TEXT_LENGTH = 2000;
 const QUEUE_FILE = path.join(DATA_DIR, '.send-queue.json');
 const QUEUE_MAX = 10;
 const QUEUE_MAX_AGE_MS = 30 * 60 * 1000; // drop items older than 30 minutes
-
-// --- Parse args ---
-const [endpoint, ...msgParts] = process.argv.slice(2);
-const message = msgParts.join(' ');
-
-if (!endpoint || !message) {
-  console.error('Usage: send.js <endpoint> <message>');
-  process.exit(1);
-}
 
 // --- Internal API helpers ---
 function getInternalToken() {
@@ -513,7 +506,7 @@ async function sendMarkdownGroup(conversationId, title, text) {
 }
 
 // --- Media sending ---
-async function sendMedia(ep, type, filePath) {
+async function sendMedia(ep, type, filePath, fileName = path.basename(filePath)) {
   const robotCode = process.env.DINGTALK_ROBOT_CODE;
   if (!robotCode) throw new Error('Missing DINGTALK_ROBOT_CODE');
 
@@ -523,15 +516,14 @@ async function sendMedia(ep, type, filePath) {
   const uploadRes = await withRetry(async () => {
     const token = await getAccessToken();
     const form = new FormData();
-    form.append('media', fs.createReadStream(filePath));
+    form.append('media', fs.createReadStream(filePath), { filename: fileName });
     const res = await axios.post('https://oapi.dingtalk.com/media/upload', form, {
       params: { access_token: token, type: type === 'image' ? 'image' : 'file' },
       headers: form.getHeaders(),
       timeout: 60000,
     });
-    if (res.data.errcode && res.data.errcode !== 0) {
-      throw new Error(`Upload failed: ${res.data.errmsg} (errcode=${res.data.errcode})`);
-    }
+    validateResponse(res.data, 'Media upload');
+    if (!res.data.media_id) throw new Error('Media upload returned no media ID');
     return res;
   }, 'media-upload');
 
@@ -571,8 +563,7 @@ async function sendMedia(ep, type, filePath) {
       }, `dm-image-${ep.id}`);
     }
   } else {
-    const fileName = path.basename(filePath);
-    const fileType = path.extname(filePath).slice(1) || 'file';
+    const fileType = path.extname(fileName).slice(1) || 'file';
     if (isGroup) {
       return withRetry(async () => {
         const t = await getAccessToken();
@@ -608,7 +599,6 @@ async function sendMedia(ep, type, filePath) {
 // --- Core send logic (used by both direct sends and queue drain) ---
 async function sendMessage(endpointStr, msg) {
   const ep = parseEndpoint(endpointStr);
-  const isGroup = ep.type === 'group';
 
   // Checked on every attempt, including queued retries, against live config.
   // Routing below uses ep.type, which the check requires to equal the real type.
@@ -624,6 +614,11 @@ async function sendMessage(endpointStr, msg) {
     return;
   }
 
+  await sendBody(endpointStr, ep, msg);
+}
+
+async function sendBody(endpointStr, ep, msg) {
+  const isGroup = ep.type === 'group';
   // Text message — chunk and send
   const chunks = chunkMessage(msg);
 
@@ -685,8 +680,33 @@ async function sendMessage(endpointStr, msg) {
   console.log(`[dingtalk] Sent ${totalChunks} chunk(s) to ${ep.id} (${isGroup ? 'group' : 'DM'})`);
 }
 
+async function sendWithAttachments(endpoint, message, attachments) {
+  const ep = parseEndpoint(endpoint);
+  const { reason } = outboundCheck(endpoint);
+  if (reason) throw new Error(`outbound blocked: ${reason}`);
+  checkAttachmentFiles(attachments);
+
+  if (message) await sendBody(endpoint, ep, message);
+  for (const [index, attachment] of attachments.entries()) {
+    try {
+      await sendMedia(ep, attachment.kind, attachment.path, attachment.name);
+    } catch (error) {
+      const bodyStatus = message ? 'body sent' : 'no body';
+      throw new Error(`Attachment ${index + 1}/${attachments.length} failed (${bodyStatus}, ${index} attachments confirmed): ${error.message}`);
+    }
+  }
+}
+
 // --- Main entry point ---
 async function main() {
+  const { endpoint, message, attachments } = readDelivery(process.argv.slice(2), () => fs.readFileSync(0, 'utf8'));
+
+  // Structured attachments must finish while Core still owns the staged copies.
+  if (attachments.length) {
+    await sendWithAttachments(endpoint, message, attachments);
+    return;
+  }
+
   // Drain queued messages first
   await drainQueue();
 
@@ -703,7 +723,7 @@ async function main() {
   }
 }
 
-main().catch(err => {
+await main().catch(err => {
   console.error(`[dingtalk] Send failed: ${err.message}`);
   process.exit(1);
 });
